@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import time
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -15,18 +17,11 @@ if TYPE_CHECKING:
     from network.server import UDPServer
 
 
-class Synchronizer:
-    """Orchestrates Berkeley synchronization rounds across all cluster nodes.
+logger = logging.getLogger(__name__)
 
-    TODO (Person 2 - Joel, integrated later with Person 3 & 4):
-        - Run `config.algorithm.num_sync_rounds` rounds spaced by `sync_interval_sec`.
-        - In each round:
-          1. Leader polls peers for their clock times (or reads local clocks in single-process phase).
-          2. Leader computes corrections via `BerkeleyAlgorithm.compute_adjustments`.
-          3. Corrections are distributed and applied to each `LocalClock`.
-        - Leave clean hooks for `NodeFailureManager` (Person 3), `UDPClient`/`UDPServer` (Person 4),
-          and `MessageCounter`/`TimeMeasurementTracker` (Person 1).
-    """
+
+class Synchronizer:
+    """Coordinate in-process rounds until UDP callbacks are wired in main."""
 
     def __init__(
         self,
@@ -49,10 +44,78 @@ class Synchronizer:
         self.time_tracker = time_tracker
         self.current_leader_id: int = config.initial_leader_id
 
+    def _available_nodes(self) -> list[int]:
+        """Let the failure manager own recovery, failures and leader selection."""
+        manager = self.node_failure_manager
+        if manager is None:
+            return sorted(self.clocks)
+
+        if self.config.failures.enable_node_failures:
+            manager.recover_due_nodes()
+            manager.maybe_fail_nodes()
+
+        alive = manager.alive_node_ids()
+        if self.config.failures.enable_node_failures and alive and manager.leader_id not in alive:
+            manager.leader_id = manager.elect_new_leader()
+        self.current_leader_id = manager.leader_id
+        return [node_id for node_id in alive if node_id in self.clocks]
+
+    def _poll_peer(self, node_id: int, round_id: int) -> float | None:
+        """UDPClient.send_and_wait will supply the reading or None on timeout."""
+        return self.clocks[node_id].get_time()
+
+    def _adjust_peer(self, node_id: int, delta: float, round_id: int) -> None:
+        """With UDP, send TIME_ADJUSTMENT and let the peer handler apply it."""
+        self.clocks[node_id].adjust(delta)
+
     def run_round(self, round_id: int) -> dict[str, Any]:
-        """Execute a single Berkeley synchronization round and return round metrics."""
-        raise NotImplementedError("Person 2 (Joel): implement Synchronizer.run_round()")
+        """Collect readings and record the before/after snapshots even for skipped rounds."""
+        if self.config.failures.enable_message_failures:
+            raise NotImplementedError("Message failures require UDP transport and server callbacks.")
+
+        available = self._available_nodes()
+        leader = self.current_leader_id
+        before = {}
+        adjustments = {}
+        if leader in available:
+            before[leader] = self.clocks[leader].get_time()
+            peers = {}
+            for node_id in available:
+                if node_id == leader:
+                    continue
+                reading = self._poll_peer(node_id, round_id)
+                if reading is not None:
+                    peers[node_id] = reading
+            before.update(peers)
+            adjustments = self.algorithm.compute_adjustments(leader, before[leader], peers)
+
+        if adjustments and not self.config.algorithm.allow_backward_jump:
+            # Leave fast clocks alone so a far-ahead outlier cannot advance the group.
+            adjustments = {node: max(0.0, delta) for node, delta in adjustments.items()}
+
+        for node_id, delta in adjustments.items():
+            if node_id == leader:
+                self.clocks[leader].adjust(delta)
+            else:
+                self._adjust_peer(node_id, delta, round_id)
+
+        data = {
+            "round_id": round_id,
+            "leader_id": leader,
+            "skipped": not adjustments,
+            "times_before": before,
+            "adjustments": adjustments,
+            "times_after": {node: self.clocks[node].get_time() for node in before},
+        }
+        if self.time_tracker is not None:
+            self.time_tracker.record_round(round_id, data)
+        logger.info("Round %d | leader=%s | adjustments (s)=%s", round_id, leader, adjustments)
+        return data
 
     def run(self) -> None:
-        """Start servers (if wired), execute all sync rounds, and shut down cleanly."""
-        raise NotImplementedError("Person 2 (Joel): implement Synchronizer.run()")
+        """Space rounds by the configured interval, leaving placeholder servers idle."""
+        settings = self.config.algorithm
+        for round_id in range(1, settings.num_sync_rounds + 1):
+            if round_id > 1:
+                time.sleep(settings.sync_interval_sec)
+            self.run_round(round_id)
