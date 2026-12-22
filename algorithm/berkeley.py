@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import math
+from statistics import mean
+
+
+def _valid_time(value: object) -> bool:
+    """Only finite numeric timestamps can contribute to a round."""
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
 
 class BerkeleyAlgorithm:
-    """Computes fault-tolerant average clock offsets for the Berkeley algorithm.
-
-    TODO (Person 2 - Joel):
-        - Compute differences relative to `leader_time` for each responding node.
-        - Optionally discard outlier offsets exceeding `max_acceptable_offset_sec`.
-        - Compute the average difference (including leader's 0.0 difference).
-        - Return per-node signed adjustments `{node_id: adjustment_sec}`.
-    """
+    """Compute signed clock corrections relative to a trusted leader."""
 
     def __init__(self, max_acceptable_offset_sec: float = 5.0) -> None:
         self.max_acceptable_offset_sec = max_acceptable_offset_sec
@@ -22,17 +28,30 @@ class BerkeleyAlgorithm:
         leader_time: float,
         peer_times: dict[int, float],
     ) -> dict[int, float]:
-        """Calculate clock adjustment deltas (in seconds) for leader and peers.
+        """Return corrections in seconds. Use math.inf to disable filtering.
 
-        Args:
-            leader_id: ID of the active time server (coordinator).
-            leader_time: Leader's local clock reading at the start of the round.
-            peer_times: Mapping of `{peer_node_id: peer_local_time}` for peers that replied.
-
-        Returns:
-            Mapping of `{node_id: delta_sec}` where positive delta advances the clock
-            and negative delta slows/steps it back. Must include `leader_id`.
+        Valid outliers receive corrections but cannot influence the target.
+        Ignore missing or invalid readings. An invalid leader leaves the
+        round without a reference, so no adjustments are returned.
         """
-        raise NotImplementedError(
-            "Person 2 (Joel): implement BerkeleyAlgorithm.compute_adjustments()"
-        )
+        if not _valid_time(leader_time):
+            return {}
+
+        offsets = {leader_id: 0.0}
+        accepted = [0.0]  # The leader always contributes exactly once.
+        for node_id, reading in peer_times.items():
+            if node_id == leader_id or not _valid_time(reading):
+                continue
+            difference = float(reading) - leader_time
+            if math.isfinite(difference):
+                offsets[node_id] = difference
+                if abs(difference) <= self.max_acceptable_offset_sec:
+                    accepted.append(difference)
+
+        average = mean(accepted)
+        adjustments = {}
+        for node_id, difference in offsets.items():
+            correction = average - difference
+            if math.isfinite(correction):
+                adjustments[node_id] = correction
+        return adjustments
